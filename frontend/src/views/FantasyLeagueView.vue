@@ -590,14 +590,8 @@
                     </span>
                     <span class="font-medium">{{ p.display_name }}</span>
                     <span class="font-bold" :class="p.points < 0 ? 'text-error' : p.is_provisional ? 'text-warning' : 'text-primary'">{{ p.is_provisional ? '⚡' : '' }}{{ Number(p.points).toFixed(1) }}</span>
-                    <span v-if="p.goals" class="text-success">{{ p.goals }}G</span>
-                    <span v-if="p.assists" class="text-info">{{ p.assists }}A</span>
-                    <span v-if="p.is_goalie_win" class="text-warning">W</span>
-                    <span v-if="p.is_shutout" class="text-accent">SO</span>
-                    <span v-if="p.is_goalie_tie" class="text-info" title="Tie, or a loss past regulation">T</span>
-                    <span v-if="p.penalties" class="text-error">{{ p.penalties }}PEN</span>
-                    <span v-if="p.ref_games" class="text-secondary">REF</span>
-                    <span v-if="p.games_played && !p.goals && !p.assists && !p.is_goalie_win && !p.is_goalie_tie && !p.ref_games" class="text-base-content/50">GP</span>
+                    <span v-if="playerRole(p) !== 'skater'" class="badge badge-xs badge-ghost" :class="ROLE_TINT[playerRole(p)]">{{ playerRole(p) === 'ref' ? 'REF' : 'G' }}</span>
+                    <span class="whitespace-nowrap tabular-nums" :class="ROLE_TINT[playerRole(p)] || 'text-base-content/60'">{{ roleStatLine(p) }}</span>
                   </div>
                 </div>
                 <!-- Zeroes: just names, dimmed -->
@@ -826,6 +820,7 @@ import { useRoute } from 'vue-router'
 import { useAuth0 } from '@auth0/auth0-vue'
 import { useUserStore } from '@/stores/user'
 import { useApiClient } from '@/api/client'
+import { groupByRole, roleStatLine, playerRole, ROLE_TINT } from '@/utils/fantasyRoleStats'
 
 // ── Roster list component (render function — no compiler needed) ──────────
 const RosterList = {
@@ -860,19 +855,15 @@ const RosterList = {
         return h('div', { class: 'text-xs text-base-content/40 italic py-2' }, 'No players drafted yet.')
       }
 
-      // Table header
-      const thead = h('thead', [
-        h('tr', [
-          h('th', { class: 'text-left text-xs font-medium opacity-60 pb-1 w-full' }, 'Player'),
-          h('th', { class: 'text-right text-xs font-medium opacity-60 pb-1 px-3 whitespace-nowrap' }, 'GP'),
-          h('th', { class: 'text-right text-xs font-medium opacity-60 pb-1 px-3 whitespace-nowrap' }, 'G'),
-          h('th', { class: 'text-right text-xs font-medium opacity-60 pb-1 px-3 whitespace-nowrap' }, 'A'),
-          h('th', { class: 'text-right text-xs font-medium opacity-60 pb-1 px-3 whitespace-nowrap text-error' }, 'PIM'),
-          h('th', { class: 'text-right text-xs font-medium opacity-60 pb-1 pl-3 whitespace-nowrap' }, 'FP'),
-        ])
-      ])
+      // Skaters, then goalie, then ref — each group with its own label and
+      // header row, showing only the stats that role's points come from.
+      // Every group renders MAX_STAT_COLS stat cells (blank ones first) so the
+      // FP column lines up down the whole table.
+      const MAX_STAT_COLS = 4
+      const thCls = 'text-right text-xs font-medium opacity-60 pb-1 px-2 sm:px-3 whitespace-nowrap'
+      const tdCls = 'text-right text-xs px-2 sm:px-3 py-1 whitespace-nowrap tabular-nums'
 
-      const rows = roster.value.map(p => {
+      const playerRow = (p, group) => {
         const icon = p.is_ref ? '🎮' : p.is_goalie ? '🥅' : '🏒'
         const liveChip = p.is_live
           ? h('span', { class: 'inline-flex items-center gap-1 ml-1' }, [
@@ -886,7 +877,7 @@ const RosterList = {
                 : h('span', { class: 'text-green-400 text-xs font-semibold' }, 'LIVE'),
             ])
           : null
-        const nameCell = h('td', { class: 'pr-4 py-1 whitespace-nowrap' }, [
+        const nameCell = h('td', { class: 'pr-2 sm:pr-4 py-1 whitespace-nowrap' }, [
           h('span', { class: 'text-sm' }, [
             `${icon} `,
             p.jersey_number
@@ -896,23 +887,48 @@ const RosterList = {
           ]),
           liveChip,
         ])
+        const pad = Array.from({ length: MAX_STAT_COLS - group.columns.length }, () => h('td', { class: tdCls }))
+        const statCells = group.columns.map(c => {
+          const v = c.value(p)
+          // Skater penalties cost points, so a non-zero count stays red.
+          const tint = group.role === 'skater'
+            ? (c.key === 'penalties' && v ? 'text-error' : 'opacity-70')
+            : group.tint
+          return h('td', { class: `${tdCls} ${tint}`, title: c.title }, v)
+        })
         return h('tr', { key: p.hb_human_id, class: 'border-t border-base-300/30' }, [
           nameCell,
-          h('td', { class: 'text-right text-xs px-3 py-1 opacity-70 whitespace-nowrap' }, p.gp ?? 0),
-          h('td', { class: 'text-right text-xs px-3 py-1 opacity-70 whitespace-nowrap' }, p.goals ?? 0),
-          h('td', { class: 'text-right text-xs px-3 py-1 opacity-70 whitespace-nowrap' }, p.assists ?? 0),
-          h('td', { class: 'text-right text-xs px-3 py-1 whitespace-nowrap ' + (p.penalties ? 'text-error' : 'opacity-70') }, p.penalties ?? 0),
-          h('td', { class: 'text-right text-xs pl-3 py-1 font-semibold text-primary whitespace-nowrap' },
+          ...pad,
+          ...statCells,
+          h('td', { class: 'text-right text-xs pl-2 sm:pl-3 py-1 font-semibold text-primary whitespace-nowrap' },
             p.fantasy_points != null
             ? (p.is_live_scoring
               ? [h('span', { title: 'Live — goalie win pending' }, '⚡'), p.fantasy_points.toFixed(1)]
               : p.fantasy_points.toFixed(1))
             : '—'),
         ])
-      })
+      }
+
+      const groupRows = (group, i) => [
+        h('tr', { key: `label-${group.role}` }, [
+          h('td', {
+            colspan: MAX_STAT_COLS + 2,
+            class: 'text-[10px] uppercase tracking-wider font-semibold pb-0.5 ' + (i ? 'pt-3 ' : '') + (group.tint || 'opacity-50'),
+          }, group.label),
+        ]),
+        h('tr', { key: `head-${group.role}` }, [
+          h('th', { class: 'text-left text-xs font-medium opacity-60 pb-1 w-full' }, 'Player'),
+          ...Array.from({ length: MAX_STAT_COLS - group.columns.length }, () => h('th', { class: thCls })),
+          ...group.columns.map(c => h('th', { class: thCls, title: c.title }, c.label)),
+          h('th', { class: 'text-right text-xs font-medium opacity-60 pb-1 pl-2 sm:pl-3 whitespace-nowrap', title: 'Fantasy points' }, 'FP'),
+        ]),
+        ...group.players.map(p => playerRow(p, group)),
+      ]
+
+      const rows = groupByRole(roster.value).flatMap(groupRows)
 
       return h('div', { class: 'overflow-x-auto' }, [
-        h('table', { class: 'w-full' }, [thead, h('tbody', rows)])
+        h('table', { class: 'w-full' }, [h('tbody', rows)])
       ])
     }
   },

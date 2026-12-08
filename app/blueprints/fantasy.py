@@ -34,6 +34,72 @@ from app.utils.names import format_player_name
 from app.utils.response import error_response, reject_if_migrated
 from hockey_blast_common_lib.game_status import StatusId, FINAL_STATUS_IDS
 
+
+# ── Per-role stat fields ──────────────────────────────────────────────────────
+# Each roster role scores from different inputs (see fantasy_scoring_service.
+# _compute_points), so every per-player stat line carries all of them and the
+# UI picks the columns for the player's role:
+#   skater: games_played, goals, assists, penalties (a COUNT, not minutes)
+#   goalie: games_played, wins, ties, shutouts
+#   ref:    ref_games, ref_penalties (called), ref_gm (game misconducts given)
+
+
+def _game_score_fields(sc) -> dict:
+    """Stat fields of ONE fantasy_game_scores row (None = not scored -> zeros)."""
+    return {
+        "goals": sc.goals if sc else 0,
+        "assists": sc.assists if sc else 0,
+        "penalties": sc.penalties if sc else 0,
+        "games_played": sc.games_played if sc else 0,
+        "is_goalie_win": bool(sc.is_goalie_win) if sc else False,
+        "is_shutout": bool(sc.is_shutout) if sc else False,
+        "is_goalie_tie": bool(sc.is_goalie_tie) if sc else False,
+        "ref_games": sc.ref_games if sc else 0,
+        "ref_penalties": sc.ref_penalties if sc else 0,
+        "ref_gm": sc.ref_gm if sc else 0,
+    }
+
+
+def _role_total_columns():
+    """SELECT columns summing every role's scoring inputs over fantasy_game_scores."""
+    from sqlalchemy import Integer, cast
+    from app.models.fantasy_game_scores import FantasyGameScores as S
+
+    return (
+        func.sum(S.goals).label("goals"),
+        func.sum(S.assists).label("assists"),
+        func.sum(S.penalties).label("penalties"),
+        func.sum(S.games_played).label("gp"),
+        func.sum(cast(S.is_goalie_win, Integer)).label("wins"),
+        func.sum(cast(S.is_goalie_tie, Integer)).label("ties"),
+        func.sum(cast(S.is_shutout, Integer)).label("shutouts"),
+        func.sum(S.ref_games).label("ref_games"),
+        func.sum(S.ref_penalties).label("ref_penalties"),
+        func.sum(S.ref_gm).label("ref_gm"),
+    )
+
+
+ROLE_TOTAL_KEYS = (
+    "goals", "assists", "penalties", "gp",
+    "wins", "ties", "shutouts",
+    "ref_games", "ref_penalties", "ref_gm",
+)
+
+
+def _role_rank(p) -> int:
+    """Display order of a roster role: skaters 0, goalies 1, refs 2."""
+    if p.get("is_ref"):
+        return 2
+    if p.get("is_goalie"):
+        return 1
+    return 0
+
+
+def _role_totals(row) -> dict:
+    """Aggregated row from _role_total_columns() -> int totals (None -> 0)."""
+    return {k: int(getattr(row, k, None) or 0) for k in ROLE_TOTAL_KEYS}
+
+
 fantasy_bp = Blueprint("fantasy", __name__)
 
 
@@ -1133,10 +1199,7 @@ def get_roster(league_id: int, user_id: int):
     stats_rows = pred.execute(
         select(
             FantasyGameScores.hb_human_id,
-            func.sum(FantasyGameScores.goals).label("goals"),
-            func.sum(FantasyGameScores.assists).label("assists"),
-            func.sum(FantasyGameScores.penalties).label("penalties"),
-            func.sum(FantasyGameScores.games_played).label("gp"),
+            *_role_total_columns(),
             func.sum(FantasyGameScores.points).label("total_pts"),
             func.bool_or(FantasyGameScores.is_provisional).label("has_provisional"),
         )
@@ -1148,10 +1211,7 @@ def get_roster(league_id: int, user_id: int):
     ).all()
     stats_map = {
         r.hb_human_id: {
-            "goals": int(r.goals or 0),
-            "assists": int(r.assists or 0),
-            "penalties": int(r.penalties or 0),
-            "gp": int(r.gp or 0),
+            **_role_totals(r),
             "total_pts": float(r.total_pts or 0),
             "has_provisional": bool(r.has_provisional or False),
         }
@@ -1247,10 +1307,8 @@ def get_roster(league_id: int, user_id: int):
             d["last_name"] = h.last_name
             d["player_name"] = format_player_name(h.first_name, h.middle_name, h.last_name)
         s = stats_map.get(r.hb_human_id, {})
-        d["goals"] = s.get("goals", 0)
-        d["assists"] = s.get("assists", 0)
-        d["penalties"] = s.get("penalties", 0)
-        d["gp"] = s.get("gp", 0)
+        for k in ROLE_TOTAL_KEYS:
+            d[k] = s.get(k, 0)
         d["fantasy_points"] = s.get("total_pts", 0.0)
         d["is_live"] = r.hb_human_id in live_human_ids
         d["live_game_id"] = live_game_id_map.get(r.hb_human_id) if r.hb_human_id in live_human_ids else None
@@ -1258,8 +1316,8 @@ def get_roster(league_id: int, user_id: int):
         d["is_live_scoring"] = bool(s.get("has_provisional", False))
         result.append(d)
 
-    # Sort: goalies last, then by fantasy_points desc
-    result.sort(key=lambda p: (p.get("is_goalie", False), -p.get("fantasy_points", 0)))
+    # Sort: skaters, then goalies, then refs; each group by fantasy_points desc
+    result.sort(key=lambda p: (_role_rank(p), -p.get("fantasy_points", 0)))
 
     return jsonify({"roster": result})
 
@@ -1431,18 +1489,13 @@ def get_league_games(league_id: int):
                 my_players.append({
                     "hb_human_id": hb_human_id,
                     "display_name": human_names.get(hb_human_id, str(hb_human_id)),
+                    "is_goalie": bool(roster_entry.is_goalie),
+                    "is_ref": bool(roster_entry.is_ref),
                     "points": float(sc.points) if sc else 0.0,
-                    "goals": sc.goals if sc else 0,
-                    "assists": sc.assists if sc else 0,
-                    "penalties": sc.penalties if sc else 0,
-                    "games_played": sc.games_played if sc else 0,
-                    "is_goalie_win": sc.is_goalie_win if sc else False,
-                    "is_shutout": sc.is_shutout if sc else False,
-                    "is_goalie_tie": sc.is_goalie_tie if sc else False,
-                    "ref_games": sc.ref_games if sc else 0,
+                    **_game_score_fields(sc),
                 })
-            # Sort: points desc, then name
-            my_players.sort(key=lambda p: (-p["points"], p["display_name"]))
+            # Sort: skaters, then goalies, then refs; points desc, then name
+            my_players.sort(key=lambda p: (_role_rank(p), -p["points"], p["display_name"]))
         elif my_roster and g_row.status_id == StatusId.OPEN:
             game_live_map = live_roster_map.get(g_row.id, {})
             game_live_scores = live_score_map.get(g_row.id, {})
@@ -1452,20 +1505,16 @@ def get_league_games(league_id: int):
                     continue
                 home_away = "H" if lr["team_id"] == g_row.home_team_id else "A"
                 sc = game_live_scores.get(hb_human_id)
+                roster_entry = my_roster[hb_human_id]
                 my_players.append({
                     "hb_human_id": hb_human_id,
                     "display_name": human_names.get(hb_human_id, str(hb_human_id)),
+                    "is_goalie": bool(roster_entry.is_goalie),
+                    "is_ref": bool(roster_entry.is_ref),
                     "jersey_number": lr["jersey_number"],
                     "home_away": home_away,
                     "points": float(sc.points) if sc else 0.0,
-                    "goals": sc.goals if sc else 0,
-                    "assists": sc.assists if sc else 0,
-                    "penalties": sc.penalties if sc else 0,
-                    "games_played": sc.games_played if sc else 0,
-                    "is_goalie_win": sc.is_goalie_win if sc else False,
-                    "is_shutout": sc.is_shutout if sc else False,
-                    "is_goalie_tie": sc.is_goalie_tie if sc else False,
-                    "ref_games": sc.ref_games if sc else 0,
+                    **_game_score_fields(sc),
                     "is_provisional": True,
                 })
             my_players.sort(key=lambda p: (p["home_away"], p["display_name"]))
